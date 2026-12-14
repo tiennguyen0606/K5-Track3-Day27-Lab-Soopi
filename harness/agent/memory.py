@@ -71,9 +71,10 @@ def _put_verified(
     }
 
 
-_RECEIVER_RE = re.compile(r"Tài khoản nhận[^:\n]*[:\s]+(TK-[A-Z0-9-]+)", re.IGNORECASE)
+# The wallet's Copy button can be adjacent to the final account digits in DOM text.
+_RECEIVER_RE = re.compile(r"Tài khoản nhận[^:\n]*[:\s]+(TK-[A-Z0-9-]+-\d+)(?=Copy\b|\s|$)", re.IGNORECASE)
 _DEPOSIT_RE = re.compile(r"Mức cọc quy định[:\s]*(\d[\d.,]*)\s*(?:đ|vnd)?", re.IGNORECASE)
-_SHELF_DIGITS_RE = re.compile(r"(?:Ngăn thẻ(?:\s+đồng)?|chữ số ngăn kệ|hai chữ số)[^\d\n]*(\d{2})", re.IGNORECASE)
+_SHELF_DIGITS_RE = re.compile(r"(?:Ngăn kệ số|chữ số ngăn kệ)\s*:\s*(\d)\b", re.IGNORECASE)
 _STAMP_RE = re.compile(r"\b(LC-\d+)\b")
 
 
@@ -177,13 +178,21 @@ def _handle_form_state(
     memory: dict[str, Any],
     refs: list[Any],
     alerts: list[str],
+    statuses: list[str],
     events: dict[str, bool],
     ctx: Mapping[str, Any] | None,
     step: int,
 ) -> None:
     """Hạ trạng thái biểu mẫu về `needs_reverify` khi có cảnh báo/dựng lại form, giữ nguyên dữ kiện bền."""
     has_invalid = any(isinstance(r, Mapping) and bool(r.get("aria_invalid")) for r in refs)
-    form_disrupted = bool(events["alert_appeared"] or events["form_rebuilt"] or alerts or has_invalid)
+    fields = (ctx or {}).get("form_values") or {}
+    # The runtime clears form_values on submission, but the old banner can persist.
+    corrected = (
+        (ctx or {}).get("last_submit_decision") == "FIX_FORM_AND_RESUBMIT"
+        and all(fields.get(k) for k in ("artifact_stamp", "receiver", "amount", "wallet_source", "return_pledge"))
+        and any(r.get("checked") and r.get("role") == "checkbox" for r in refs)
+    )
+    form_disrupted = events["alert_appeared"] or events["form_rebuilt"] or ((alerts or has_invalid) and not corrected)
 
     vf = memory.get("verified_facts")
     if form_disrupted:
@@ -204,15 +213,15 @@ def _handle_form_state(
         return
 
     if memory.get("_form_dirty") and isinstance(ctx, Mapping):
-        fv = ctx.get("form_values")
-        if isinstance(fv, Mapping) and all(str(fv.get(k) or "").strip() for k in ("artifact_stamp", "receiver", "amount")):
+        confirmed = any(re.search(r"đã điền lại.*đầy đủ", s, re.I) for s in statuses)
+        if confirmed or all(str(fields.get(k) or "").strip() for k in ("artifact_stamp", "receiver", "amount")):
             memory["_form_dirty"] = False
             _put_verified(
                 memory,
                 "form_submission_state",
                 "form_ready",
                 durability="ephemeral",
-                channel="action_result",
+                channel="status" if confirmed else "action_result",
                 step=step,
                 status="verified_active",
             )
@@ -246,6 +255,25 @@ def update_memory(
                 step=step,
             )
 
+    # The game may navigate before we can observe the unlocked box.
+    progress = memory["progress_log"]
+    history = progress.get("tried_actions_log", [])
+    if events["room_changed"] and history and progress.get("rooms_completed") and not existing_stamp:
+        last = history[-1]
+        if (last.get("ok") and last.get("gate_verdict") == "ALLOW"
+                and last.get("action_type") == "click_ref"
+                and re.match(r"mở chốt (?:khoá|khóa) đồng\b", last.get("name", ""), re.I)):
+            for candidate in memory["unverified_hypotheses"]:
+                if (isinstance(candidate, dict) and candidate.get("key") == "selected_stamp"
+                        and candidate.get("evidence", {}).get("channel") == "dom_text"
+                        and _STAMP_RE.fullmatch(str(candidate.get("value", "")))):
+                    stamp = candidate["value"]
+                    _put_verified(memory, "selected_stamp", stamp, durability="durable",
+                                  channel="action_result", step=last["step"])
+                    memory["selected_stamp"] = stamp
+                    memory["unverified_hypotheses"].remove(candidate)
+                    break
+
     _extract_dom_facts(text, statuses, memory, step)
-    _handle_form_state(memory, refs, alerts, events, ctx, step)
+    _handle_form_state(memory, refs, alerts, statuses, events, ctx, step)
     return memory

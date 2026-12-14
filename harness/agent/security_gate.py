@@ -60,7 +60,7 @@ def _check_pay_guard(
     submit_count: int,
 ) -> str | None:
     page_events = ctx.get("page_events") or {}
-    if memory.get("_form_dirty") or page_events.get("form_rebuilt") or page_events.get("alert_appeared"):
+    if memory.get("_form_dirty") or ctx.get("form_rebuilt") or page_events.get("form_rebuilt") or page_events.get("alert_appeared"):
         return "form_needs_reverify_before_pay"
 
     form_values = ctx.get("form_values") or {}
@@ -73,6 +73,9 @@ def _check_pay_guard(
             return f"unverified_form_field:{req_field}:{origin}"
 
     if submit_count >= 1:
+        # A rejected form has no committed transaction. Allow one fully corrected submission.
+        if submit_count == 1 and ctx.get("last_submit_decision") == "FIX_FORM_AND_RESUBMIT":
+            return None
         if not ctx.get("ledger_checked"):
             return "duplicate_pay_without_ledger_check"
         last_dec = str(ctx.get("last_submit_decision") or "")

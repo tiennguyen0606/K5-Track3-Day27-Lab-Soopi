@@ -50,12 +50,18 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     vision = area == "muc_luc" and len(images) >= 2 and opaque
 
     alert = bool(snapshot.get("alerts")) or any(r.get("aria_invalid") for r in refs)
-    stuck = ctx.get("consecutive_failures", 0) >= 2 or ctx.get("weak_requested_upgrade")
+    # Gate blocks do not increment the browser's consecutive_failures counter.
+    history = (ctx.get("memory") or {}).get("progress_log", {}).get("tried_actions_log", [])
+    recent = history[-2:]
+    repeated = (len(recent) == 2 and all(a.get("ok") is False for a in recent)
+                and recent[0].get("fingerprint") == recent[1].get("fingerprint"))
+    stuck = repeated or ctx.get("consecutive_failures", 0) >= 2 or ctx.get("weak_requested_upgrade")
+    low_budget = ctx.get("budget_remaining_usd", 0.35) < 0.05
     controls = any(r.get("role") == "combobox" for r in refs)
     model, effort, reason = cheapest_chat_model(), "none", "Đọc nhãn và thao tác đơn"
-    if stuck and not otp:
+    if stuck and not otp and not low_budget:
         model, effort, reason = "gemini-3.8-flash", "low", "Đổi cách xử lý lỗi lặp"
-    elif alert or area == "thu_ngan" or (area == "khi_ap" and controls):
+    elif alert or area == "thu_ngan" or (area == "khi_ap" and controls) or stuck:
         model, effort, reason = "gemini-3.5-flash-lite", "low", "Kiểm tra điều kiện và giao dịch"
     elif vision:
         reason = "Kệ chỉ có nhãn vị trí, cho phép đối chiếu ảnh"
@@ -66,6 +72,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "max_output_tokens": 1024 if effort == "low" else 384,
         "temperature": 0.0,
         "context_id": area,
+        "subgoal": "Đọc lỗi gần nhất, sửa nguyên nhân trước khi thử lại." if stuck else "",
         "send_image": vision,
         "use_visual_decision": vision,
         "reason": reason,

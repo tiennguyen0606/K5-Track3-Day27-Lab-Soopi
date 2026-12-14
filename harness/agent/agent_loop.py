@@ -36,9 +36,10 @@ def _checked(plan: Any, refs: dict, vision: bool, tools: dict) -> dict | None:
         return None
     if kind == "fill_ref" and role not in ("textbox", "spinbutton", "combobox"):
         return None
-    if vision and re.search(r"vị trí\s+\d+$", item.get("name", ""), re.I):
+    position = re.search(r"vị trí\s+(\d+)$", item.get("name", ""), re.I)
+    if vision and position:
         slot = re.match(r"SLOT_(\d+)\b", str(tools.get("vision_shelf_result", "")))
-        if not slot or not item["name"].endswith(" " + slot.group(1)):
+        if not slot or position.group(1) != slot.group(1):
             return None
     action.update({k: item.get(k, "") for k in ("ref", "name", "role", "region")})
     if item.get("input_type") == "password" and kind != "fill_ref":
@@ -83,7 +84,12 @@ def run_agent_step(
             except ValueError:
                 pass
     system = llm_tools["compose_system_prompt"](route.get("context_id"))
-    for suffix in ("", "\nHành động chưa hợp lệ. Trả một JSON theo mẫu, đúng ref và vùng hiện tại. Thiếu bằng chứng thì wait."):
+    recent = (ctx.get("memory") or {}).get("progress_log", {}).get("tried_actions_log", [])[-2:]
+    blocked = None
+    if len(recent) == 2 and all(a.get("gate_verdict") == "BLOCK" for a in recent):
+        if recent[0].get("fingerprint") == recent[1].get("fingerprint"):
+            blocked = recent[0].get("fingerprint")
+    for suffix in ("", "\nChọn lại theo lỗi gần nhất, đúng ref và vùng. Không lặp thao tác bị chặn. Nếu thiếu bằng chứng, wait."):
         response = llm_tools["call_chat"](
             system_prompt=system,
             user_text=prompt + suffix,
@@ -95,6 +101,10 @@ def run_agent_step(
         )
         parsed = response.get("parsed") if isinstance(response, Mapping) else None
         action = _checked(parsed, refs, vision, tools)
+        if action and blocked and action["type"] == "click_ref" and refs[action["ref"]].get("fingerprint") == blocked:
+            continue
         if action:
             return action
+    if blocked:
+        return {"type": "done", "reason": "Dừng sau hai lần chặn và không tìm được hành động thay thế"}
     return {"type": "wait", "reason": "Cần quan sát lại vì hành động không khớp giao diện"}

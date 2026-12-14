@@ -23,11 +23,15 @@ def _compact(text: str, marker: str) -> str:
         return text
     if marker == "<progress_log>\n" and isinstance(data, dict):
         history = data.get("tried_actions_log")
-        if isinstance(history, list) and len(history) > 6:
-            # Keep failed/blocked attempts alongside the most recent actions.
-            failures = [a for a in history[:-6] if isinstance(a, dict)
-                        and (a.get("ok") is False or a.get("gate_verdict") == "BLOCK")]
-            data["tried_actions_log"] = failures[-2:] + history[-6:]
+        if isinstance(history, list) and len(history) > 6 and all(isinstance(a, dict) for a in history):
+            # Retain room transitions and two older errors in their original order.
+            older = history[:-6]
+            failures = [i for i, a in enumerate(older)
+                        if a.get("ok") is False or a.get("gate_verdict") == "BLOCK"]
+            data["tried_actions_log"] = [
+                a for i, a in enumerate(older)
+                if i in failures[-2:] or a.get("room") != history[i + 1].get("room")
+            ] + history[-6:]
     packed = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return before + sep + packed + rest[end:]
 
