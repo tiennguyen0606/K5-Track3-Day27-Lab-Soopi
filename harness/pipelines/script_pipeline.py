@@ -32,16 +32,17 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
 
     required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
 
-    # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
-    # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
-        return {
-            "ok": False,
-            "passed": False,
-            "error_code": "NOT_FOUND",
-            "fallback_to_agent": True,
-            "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
-        }
+    # Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác.
+    for sel in required_selectors:
+        loc = page.locator(sel)
+        if loc.count() != 1 or not loc.is_visible():
+            return {
+                "ok": False,
+                "passed": False,
+                "error_code": "NOT_FOUND",
+                "fallback_to_agent": True,
+                "detail": f"Selector cứng không khớp hoặc không hiển thị ({sel}) → chuyển sang vòng lặp Agent.",
+            }
 
     page.fill("#member-id", str(credentials["member_id"]))
     page.fill("#member-password", str(credentials["password"]))
@@ -51,6 +52,6 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
         "ok": True,
         "passed": True,
         "error_code": "OK",
-        "fallback_to_agent": True,
-        "detail": "Bản nền đã gửi biểu mẫu Tiền Sảnh bằng script $0.",
+        "fallback_to_agent": False,
+        "detail": "Đã gửi biểu mẫu Tiền Sảnh bằng script $0.",
     }
