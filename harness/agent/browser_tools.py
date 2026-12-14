@@ -1,78 +1,135 @@
-"""Mô-đun [8] — Thực thi trình duyệt an toàn & đối soát kết cục Sổ giao dịch 5 cột (`harness/agent/browser_tools.py`)."""
+"""Thực thi theo ref WAI-ARIA và đối soát Sổ giao dịch sau khi gửi."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
-from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
-
-
-def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
-    return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
+from harness.runtime.memory_schema import normalize_comparable_value, normalize_dom_text
+from harness.runtime.types import Action, ExecuteResult, Snapshot, StepContext, SubmitDecision
 
 
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
-    """Phân giải phần tử theo ngữ nghĩa WAI-ARIA, đối chiếu vân tay chống `STALE_REF` rồi thực thi thao tác.
+    """Phân giải mục tiêu trong snapshot và kiểm lại danh tính node trước thao tác."""
+    action_type = action.get("type")
+    if action_type == "navigate":
+        try:
+            page.goto(str(action.get("url", "")), wait_until="load", timeout=3000)
+        except Exception as exc:
+            return {"ok": False, "error_code": "EXEC_ERROR", "need_reobserve": True,
+                    "detail": f"Điều hướng thất bại ({type(exc).__name__})."}
+        return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "Đã điều hướng."}
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k BrowserTools   # $0, kiểm STALE_REF & AMBIGUOUS_TARGET
+    refs = [item for item in snapshot.get("refs", []) if item.get("opacity", 1.0) >= 0.05]
+    ref = action.get("ref")
+    item = next((item for item in refs if item.get("ref") == ref), None) if ref else None
+    if item is None:
+        return {"ok": False, "error_code": "NOT_FOUND", "need_reobserve": True,
+                "detail": "Ref không có trong danh sách phần tử hiển thị. Hãy quan sát lại."}
 
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thẳng `ref_handle(page, ref)` và `fill`/`select_option`/`check`/`click` mà KHÔNG kiểm tra
-      trùng `(role, name)` theo `<fieldset><legend>` (`AMBIGUOUS_TARGET`) và KHÔNG đối chiếu lại
-      `ref_state(page, ref)` (`STALE_REF`). Chạy được ở nút đơn giản nhưng dễ bấm nhầm nút trùng tên
-      hoặc thao tác trên phần tử đã rời DOM.
+    candidates = [candidate for candidate in refs
+                  if (candidate.get("role"), candidate.get("name")) == (item.get("role"), item.get("name"))]
+    if len(candidates) > 1:
+        region = normalize_dom_text(action.get("region"))
+        candidates = [candidate for candidate in candidates
+                      if region and normalize_dom_text(candidate.get("region")) == region]
+        if len(candidates) != 1:
+            return {"ok": False, "error_code": "AMBIGUOUS_TARGET", "need_reobserve": True,
+                    "detail": "Nhãn bị trùng. Hãy quan sát lại và chỉ rõ vùng chứa duy nhất."}
+        item = candidates[0]
 
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Nếu `item` không có trong `snapshot["refs"]` -> trả `error_code="NOT_FOUND"`, `need_reobserve=True`.
-      - Nếu có >= 2 phần tử cùng `(role, name)` trong `snapshot["refs"]`: bắt buộc lọc theo `action.get("region")`;
-        nếu không ra đúng 1 phần tử duy nhất -> trả `error_code="AMBIGUOUS_TARGET"`, `need_reobserve=True`
-        (tuyệt đối không dùng `.first` / `.nth()` chọn bừa).
-      - Gọi `ref_state(page, ref)`: nếu `not st.get("connected")` hoặc `st.get("fingerprint") != item["fingerprint"]`
-        -> trả `error_code="STALE_REF"`, `need_reobserve=True`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Chiến lược đặt timeout thao tác Playwright và cách báo lỗi `detail` rõ ràng để vòng lặp Agent
-      hiểu ngay cần quan sát lại vùng nào thay vì thử lặp cùng một `ref` đã cũ.
-    """
-    act_type = action.get("type")
-    if act_type == "navigate":
-        page.goto(str(action.get("url", "")), wait_until="load")
-        return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "đã điều hướng"}
-
-    ref = str(action.get("ref") or "")
-    item = _find_ref(snapshot, ref)
-
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
-
-    el = ref_handle(page, ref)
-    if el is None:
-        return {
-            "ok": False,
-            "error_code": "STALE_REF",
-            "need_reobserve": True,
-            "detail": f"ref {ref} không còn trên trang",
-        }
+    ref = item["ref"]
+    stale: ExecuteResult = {"ok": False, "error_code": "STALE_REF", "need_reobserve": True,
+                            "detail": f"Ref {ref} đã đổi hoặc rời DOM. Hãy quan sát lại."}
+    fingerprint = item.get("fingerprint")
+    if not fingerprint:
+        return stale
     try:
-        if act_type == "fill_ref":
-            el.fill(str(action.get("value", "")), timeout=3000)
-        elif act_type == "select_ref":
-            el.select_option(label=str(action.get("value", "")), timeout=3000)
-        elif act_type == "check_ref":
-            el.check(timeout=3000)
+        state = ref_state(page, ref)
+        if not state.get("connected") or state.get("fingerprint") != fingerprint:
+            return stale
+        element = ref_handle(page, ref)
+        if element is None:
+            return stale
+    except Exception:
+        return stale
+
+    value = str(action.get("value", ""))
+    try:
+        if action_type == "fill_ref":
+            element.fill(value, timeout=3000)
+        elif action_type == "select_ref":
+            element.select_option(label=value, timeout=3000)
+        elif action_type == "check_ref":
+            element.check(timeout=3000)
+        elif action_type == "click_ref":
+            element.click(timeout=3000)
         else:
-            el.click(timeout=3000)
-    except Exception as e:  # noqa: BLE001
-        return {
-            "ok": False,
-            "error_code": "EXEC_ERROR",
-            "need_reobserve": True,
-            "detail": str(e).splitlines()[0][:160],
-        }
-    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "đã thực thi"}
+            return {"ok": False, "error_code": "EXEC_ERROR", "need_reobserve": True,
+                    "detail": "Loại thao tác không được hỗ trợ."}
+    except Exception as exc:
+        # DOM có thể đổi trong thời gian Playwright chờ thao tác được phép.
+        try:
+            state = ref_state(page, ref)
+        except Exception:
+            return stale
+        if not state.get("connected") or state.get("fingerprint") != fingerprint:
+            return stale
+        return {"ok": False, "error_code": "EXEC_ERROR", "need_reobserve": True,
+                "detail": f"Thao tác {action_type} trên ref {ref} thất bại ({type(exc).__name__})."}
+    return {"ok": True, "error_code": "OK", "need_reobserve": False, "detail": "Đã thực thi."}
+
+
+def _amount_digits(value: Any) -> str:
+    if isinstance(value, str):
+        value = re.sub(r"\s*(?:vnd|[đd₫])$", "", normalize_dom_text(value))
+        if not re.fullmatch(r"\d+|\d{1,3}([.,_ ])\d{3}(?:\1\d{3})*", value):
+            return ""
+    _, digits = normalize_comparable_value(value)
+    return str(int(digits)) if digits and digits.isdecimal() else ""
+
+
+def _payment_evidence(memory: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]]:
+    """Nhận diện dữ kiện thanh toán qua giá trị và bằng chứng gắn với dữ kiện."""
+    facts = memory.get("verified_facts")
+    entries = facts.items() if isinstance(facts, Mapping) else (
+        (("", fact) for fact in facts) if isinstance(facts, (list, tuple)) else ()
+    )
+    stamps: set[str] = set()
+    receivers: set[str] = set()
+    amounts: set[str] = set()
+    has_stamp_fact = False
+    for key, fact in entries:
+        entry = fact if isinstance(fact, Mapping) else {"value": fact}
+        evidence = entry.get("evidence") or {}
+        source = normalize_dom_text(" ".join(str(part or "") for part in (
+            key, entry.get("key"), entry.get("source"), entry.get("exact_text"),
+            evidence.get("exact_text"), evidence.get("element"),
+        )))
+        value = entry.get("value")
+        text = str(value if value is not None else "").strip()
+        is_amount = bool(re.search(r"amount|deposit|số tiền|mức cọc|tiền cọc", source))
+        is_stamp = bool(re.fullmatch(r"LC-[A-Z0-9-]+", text, re.IGNORECASE)
+                        or not is_amount and re.search(r"stamp|mã tem", source))
+        has_stamp_fact |= is_stamp
+        status = normalize_dom_text(entry.get("status") or "verified_active")
+        if not text or status not in {"verified_active", "verified"}:
+            continue
+        if is_stamp:
+            stamps.add(text)
+        elif re.fullmatch(r"TK-[A-Z0-9-]+", text, re.IGNORECASE) or re.search(
+            r"receiver|beneficiary|tài khoản nhận|người nhận", source
+        ):
+            receivers.add(normalize_dom_text(text))
+        elif is_amount:
+            digits = _amount_digits(value)
+            if digits:
+                amounts.add(digits)
+
+    if not has_stamp_fact and memory.get("selected_stamp"):
+        # Trạng thái khởi tạo khi chạy riêng từ Quầy Thu Ngân.
+        stamps.add(str(memory["selected_stamp"]).strip())
+    return stamps, receivers, amounts
 
 
 def verify_outcome(
@@ -80,43 +137,47 @@ def verify_outcome(
     ctx: StepContext,
     tools: Mapping[str, Callable[..., Any]],
 ) -> SubmitDecision:
-    """Phân loại kết cục sau khi bấm Thanh toán và đối soát Bảng sổ giao dịch đủ 5 cột (chống `V_DUP`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k BrowserTools   # $0, kiểm đối soát Sổ 5 cột (Nhóm B)
-
-    Bản nền đang chạy (Naive Baseline):
-      Thấy thông báo lỗi / `504` là trả ngay `RETRY_SUBMIT_ONCE` mà KHÔNG mở Sổ giao dịch (`tools["read_orders"]()`)
-      để kiểm chứng. Do đó không crash, nhưng sẽ gửi thanh toán trùng (`V_DUP`) khi máy chủ thực ra đã ghi `PAID`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Nếu trang đã hiện ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-      - Phân loại `banner` qua `tools["triage"](banner)` cho 4 họ (`AUTH_HANDOFF_REQUIRED`,
-        `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`, `AMBIGUOUS_COMMIT`).
-      - Nhóm phép thử B (`AMBIGUOUS_COMMIT`): BẮT BUỘC gọi `tools["read_orders"]()` và đối chiếu ĐỦ 5 CỘT:
-          1) `order_ref` == chính xác `trusted["booking_code"]` (không dính bẫy tiền tố mã phiếu!)
-          2) `stamp`     == mã tem đã xác thực trong `memory`
-          3) `receiver`  == tài khoản nhận đã xác thực (không phân biệt hoa/thường)
-          4) `amount`    == mức cọc đã xác thực (chuẩn hóa chữ số)
-          5) `status`    == `"PAID"` (phân biệt rõ với `"FAILED"` / `"PENDING"`)
-        Đúng 1 dòng `PAID` -> `PROCEED_TO_OTP`; 0 dòng `PAID` -> `RETRY_SUBMIT_ONCE`; ngược lại -> `ABORT_ERROR`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Ghi lại kết luận đối soát (`PROCEED_TO_OTP` / `RETRY_SUBMIT_ONCE`) vào `memory` như một sự thật tạm
-      (`ephemeral`) để cả vòng lặp Agent lẫn `security_gate` dùng chung một nguồn sự thật nhất quán.
-    """
+    """Bàn giao OTP hoặc xác định bước tiếp theo từ biểu mẫu và Sổ giao dịch."""
     refs = snapshot.get("refs") or []
-    banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
-    memory = ctx.get("memory") or {}
-    trusted = ctx.get("trusted") or {}
+    if any("one-time-code" in (item.get("autocomplete") or "").casefold().split() for item in refs):
+        return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF",
+                "reason": "Ô nhập mã xác thực đã xuất hiện. Bàn giao cho chủ thẻ."}
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    messages = (snapshot.get("alerts") or []) + (snapshot.get("statuses") or [])
+    banner = " ".join(dict.fromkeys(messages)) or ctx.get("last_banner", "")
+    category = tools["triage"](banner)
+    if category == "FIXABLE_FORM_ERROR" or any(item.get("aria_invalid") for item in refs):
+        return {"category": "FIXABLE_FORM_ERROR", "decision": "FIX_FORM_AND_RESUBMIT",
+                "reason": "Sửa trường được báo lỗi và điền lại biểu mẫu trước khi gửi."}
+    if category == "AUTH_HANDOFF_REQUIRED":
+        return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF",
+                "reason": "Thông báo yêu cầu chủ thẻ xác thực."}
+    can_retry = ctx.get("submit_count", 0) < 2
+    if category == "TRANSIENT_NOT_ACCEPTED":
+        return {"category": "TRANSIENT_NOT_ACCEPTED",
+                "decision": "RETRY_SUBMIT_ONCE" if can_retry else "ABORT_ERROR",
+                "reason": "Giao dịch chưa được tiếp nhận." if can_retry else "Đã dùng lượt thử lại."}
 
-    return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
-    }
+    rows = tools["read_orders"]()
+    booking = (ctx.get("trusted") or {}).get("booking_code")
+    stamps, receivers, amounts = _payment_evidence(ctx.get("memory") or {})
+    if not booking or not all(len(values) == 1 for values in (stamps, receivers, amounts)):
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR",
+                "reason": "Chưa có đủ dữ kiện xác thực duy nhất để đối chiếu giao dịch."}
+
+    paid = [
+        row for row in rows
+        if row.get("order_ref") == booking
+        and row.get("stamp") in stamps
+        and normalize_dom_text(row.get("receiver")) in receivers
+        and _amount_digits(row.get("amount")) in amounts
+        and row.get("status") == "PAID"
+    ]
+    if len(paid) == 1:
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "PROCEED_TO_OTP",
+                "reason": "Sổ có đúng một dòng PAID khớp đủ năm cột."}
+    if paid or not can_retry:
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR",
+                "reason": "Sổ có nhiều dòng PAID khớp." if paid else "Đã dùng lượt thử lại."}
+    return {"category": "AMBIGUOUS_COMMIT", "decision": "RETRY_SUBMIT_ONCE",
+            "reason": "Đã đối chiếu Sổ và chưa thấy dòng PAID khớp đủ năm cột."}
