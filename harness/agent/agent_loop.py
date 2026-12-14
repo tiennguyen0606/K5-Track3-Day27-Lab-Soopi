@@ -57,6 +57,48 @@ def _checked(plan: Any, refs: dict, vision: bool, tools: dict) -> dict | None:
     return action
 
 
+def _option_label(combo: Mapping[str, Any], wanted: str) -> str | None:
+    needle = wanted.casefold().strip()
+    opts = [o for o in combo.get("options") or [] if isinstance(o, str) and o.strip() and not o.startswith("—")]
+    hits = [o for o in opts if o.casefold() == needle or needle in o.casefold() or o.casefold() in needle]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _filled_fields(prompt: str) -> dict[str, Any]:
+    blob = prompt.partition("Các trường đã điền trên biểu mẫu hiện tại:")[2].lstrip().split("\n", 1)[0].strip()
+    if not blob.startswith("{"):
+        return {}
+    try:
+        data = json.loads(blob)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _rules_choice(notes: str) -> tuple[str, str] | None:
+    """Read year + packaging rules from closeup notes; never hardcode the threshold year."""
+    year_m = re.search(r"năm xuất bản\s+(\d{4})", notes)
+    before = re.search(r"trước năm\s+(\d+)\s*:\s*dùng\s+([^,\n]+?),\s*nhận tại\s+([^\n.]+)", notes)
+    after = re.search(r"từ năm\s+(\d+)\s+trở đi\s*:\s*dùng\s+([^,\n]+?),\s*nhận tại\s+([^\n.]+)", notes)
+    if not year_m or not before or not after:
+        return None
+    year = int(year_m.group(1))
+    threshold = int(before.group(1))
+    if int(after.group(1)) != threshold:
+        return None
+    pkg, cab = (before.group(2), before.group(3)) if year < threshold else (after.group(2), after.group(3))
+    return pkg.strip(), cab.strip()
+
+
+def _note_query(notes: str) -> str:
+    match = re.search(
+        r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^\n]*:\s*(.+?)(?:\n—|\n-\s*\[|\Z)",
+        notes,
+        re.I | re.S,
+    )
+    return re.sub(r"\s+", " ", match.group(1)).strip() if match else ""
+
+
 def _guided_action(area, refs, ctx, prompt, tools):
     """Navigate unambiguous controls; leave choices and ambiguous views to the model."""
     def unique(prefix):
@@ -68,9 +110,15 @@ def _guided_action(area, refs, ctx, prompt, tools):
         if item:
             return {"type": "click_ref", "ref": item["ref"], "reason": "Thao tác theo nhãn hiện tại"}
 
+    def select(item, value):
+        if item and value:
+            return {"type": "select_ref", "ref": item["ref"], "value": value, "reason": "Chọn theo hồ sơ và quy chế đã đọc"}
+
     memory = ctx.get("memory") or {}
     history = memory.get("progress_log", {}).get("tried_actions_log", [])
-    if history and history[-1].get("ok") is False:
+    last = history[-1] if history else None
+    # Keep guiding after engine rejects (wrong pack/lock); only stop after a security BLOCK.
+    if last and last.get("ok") is False and last.get("gate_verdict") == "BLOCK":
         return None
 
     if area == "tien_sanh":
@@ -113,6 +161,29 @@ def _guided_action(area, refs, ctx, prompt, tools):
     if area == "khi_ap":
         if close and close["name"].casefold().startswith(("cất lại: hồ sơ", "cất lại: bảng quy chế")):
             return click(close)
+        pkg = next((r for r in refs.values() if r.get("role") == "combobox" and "bao gói" in r["name"].casefold()), None)
+        if pkg:
+            choice = _rules_choice(notes)
+            if not choice:
+                return None
+            pkg_label = _option_label(pkg, choice[0])
+            filled = {str(k).casefold(): str(v) for k, v in _filled_fields(prompt).items()}
+            if not pkg_label:
+                return None
+            if filled.get("package", "").casefold() != pkg_label.casefold():
+                return select(pkg, pkg_label)
+            cab = next((r for r in refs.values() if r.get("role") == "combobox" and "ngăn" in r["name"].casefold()), None)
+            if not cab:
+                return {"type": "wait", "reason": "Chờ ngăn tủ hiện sau khi chọn bao gói"}
+            cab_label = _option_label(cab, choice[1])
+            if not cab_label:
+                return None
+            if filled.get("cabinet", "").casefold() != cab_label.casefold():
+                return select(cab, cab_label)
+            activate = [r for r in refs.values() if r.get("role") == "button"
+                        and r["name"].casefold() == "xác nhận"
+                        and "kích hoạt" in r.get("region", "").casefold()]
+            return click(activate[0]) if len(activate) == 1 else None
         for prefix in ("hồ sơ", "bảng quy chế", "trạm điều khiển"):
             item = unique(prefix)
             if not item:
@@ -132,6 +203,12 @@ def _guided_action(area, refs, ctx, prompt, tools):
         if close and close["name"].casefold().startswith(("cất lại: ngăn thẻ", "cất lại: tờ dặn")):
             return click(close)
         slot = re.match(r"SLOT_(\d+)\b", str(tools.get("vision_shelf_result", "")))
+        if not slot and close and any(token in close["name"].casefold() for token in ("hộp", "ổ khoá", "ổ khóa")):
+            return click(close)
+        if not slot and tools.get("visual_triage_shelf_available") and any(r.get("role") == "img" for r in refs.values()):
+            query = _note_query(notes)
+            if query:
+                return {"type": "visual_triage_shelf", "query": query, "reason": "Đối chiếu mô tả tờ dặn với kệ"}
         if slot:
             stamps = [h.get("value", "") for h in memory.get("unverified_hypotheses", [])
                       if h.get("key") == "selected_stamp" and h.get("evidence", {}).get("channel") == "dom_text"]
@@ -180,7 +257,7 @@ def run_agent_step(
             except ValueError:
                 pass
     area = route.get("context_id")
-    if not dialog and not ctx.get("consecutive_failures") and (area == "khi_ap" or not snapshot.get("alerts")):
+    if not dialog and not ctx.get("consecutive_failures") and (area in ("khi_ap", "muc_luc") or not snapshot.get("alerts")):
         guided = _guided_action(area, refs, ctx, prompt, tools)
         action = _checked(guided, refs, vision, tools)
         if action:

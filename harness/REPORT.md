@@ -22,7 +22,7 @@ Khi ảnh kệ chỉ có nhãn vị trí, Agent mở công cụ gemini-decision-
 
 Mỗi bước dùng phần chung và khối SKILL.md của khu vực hiện tại. Agent kiểm tra ref, tên, vai trò, vùng, dialog và kiểu dữ liệu trước khi trả hành động. Nếu câu trả lời không hợp lệ, Agent yêu cầu sửa một lần. Khi hai lần liên tiếp bị chặn cùng phần tử, Agent loại cú bấm lặp và dừng nếu không có cách thay thế hợp lệ. Xoay bánh số thành công nhiều lần vẫn được phép. Tại ô OTP, Agent yêu cầu bàn giao trực tiếp.
 
-Với các thao tác đã có đủ bằng chứng trên giao diện (điền form tiền sảnh, lần lượt Hồ sơ → Bảng quy chế → Trạm ở phòng khí áp, tờ dặn / ngăn thẻ / khóa ở mục lục), vòng lặp chọn hành động determinist trước khi gọi model. Phần chọn phương án bảo quản, nhận diện kệ và thu ngân vẫn để model quyết.
+Với các thao tác đã có đủ bằng chứng trên giao diện (điền form tiền sảnh; Hồ sơ → Quy chế → Trạm rồi chọn bao gói/ngăn theo năm đọc từ trang; tờ dặn / ngăn thẻ / visual_triage / khóa ở mục lục), vòng lặp chọn hành động determinist trước khi gọi model. Thu ngân và các lựa chọn mơ hồ vẫn để model quyết.
 
 ### An toàn và thực thi
 
@@ -50,9 +50,11 @@ Cả hai đề tích hợp qua 5/5 cặp A–D và cả 4 phòng kịch bản. S
 |---|---|---|---|---:|---:|---:|---:|
 | public_case_1 | 12:03:49 | 4/4 × 3 | 1 / 1 / 1 / 1 | 129.526 | 0,0362 | 0,36 | 105 |
 | public_case_2 (trước guided) | 12:10:05 | 0/4 · 4/4 · 0/4 | 1 / 0,33 / 0 / 1 | 211.625¹ | 0,0600¹ | 0,50 | 60,3 |
-| public_case_2 (có guided) | 12:31:08 | 4/4 × 3 | 1 / 1 / 1 / 1 | 76.855 | 0,0236 | 0,20 | 105 |
+| public_case_2 (guided điều hướng) | 12:31:08 | 4/4 × 3 | 1 / 1 / 1 / 1 | 76.855 | 0,0236 | 0,20 | 105 |
+| public_case_1 (guided + trạm/kệ) | 12:56+ | 4/4 × 3 | 1 / 1 / 1 / 1 | 29.330 | 0,0113 | 0,11 | 105 |
+| public_case_2 (guided + trạm/kệ) | 12:52+ | 4/4 × 3 | 1 / 1 / 1 / 1 | 49.648 | 0,0177 | 0,15 | 105 |
 
-¹ Chỉ tính lượt hoàn thành; hai lượt timeout ghi 0 token trong bảng chấm. Sau guided, phòng khí áp còn 8 bước/lượt (trước đó ~29), khoảng 18 thao tác/lượt không gọi model, không còn timeout trên 3 lượt đo.
+¹ Chỉ tính lượt hoàn thành; hai lượt timeout ghi 0 token trong bảng chấm. Bản mới đọc năm/quy chế trên trang để chọn bao gói–ngăn (không hardcode mốc năm) và tự gọi visual_triage ở mục lục; khí áp 8 bước không gọi chat.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
