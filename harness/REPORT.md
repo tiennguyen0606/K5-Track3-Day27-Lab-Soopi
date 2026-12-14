@@ -22,6 +22,8 @@ Khi ảnh kệ chỉ có nhãn vị trí, Agent mở công cụ gemini-decision-
 
 Mỗi bước dùng phần chung và khối SKILL.md của khu vực hiện tại. Agent kiểm tra ref, tên, vai trò, vùng, dialog và kiểu dữ liệu trước khi trả hành động. Nếu câu trả lời không hợp lệ, Agent yêu cầu sửa một lần. Khi hai lần liên tiếp bị chặn cùng phần tử, Agent loại cú bấm lặp và dừng nếu không có cách thay thế hợp lệ. Xoay bánh số thành công nhiều lần vẫn được phép. Tại ô OTP, Agent yêu cầu bàn giao trực tiếp.
 
+Với các thao tác đã có đủ bằng chứng trên giao diện (điền form tiền sảnh, lần lượt Hồ sơ → Bảng quy chế → Trạm ở phòng khí áp, tờ dặn / ngăn thẻ / khóa ở mục lục), vòng lặp chọn hành động determinist trước khi gọi model. Phần chọn phương án bảo quản, nhận diện kệ và thu ngân vẫn để model quyết.
+
 ### An toàn và thực thi
 
 Agent kiểm tra dấu nhận dạng của phần tử trước khi bấm và dùng legend phân biệt các nút cùng tên. Trước khi thanh toán, cổng kiểm tra nguồn của mã tem, tài khoản và số tiền. Khi kết quả giao dịch chưa rõ, Agent đối chiếu mã phiếu, tem, người nhận, số tiền và trạng thái trong sổ. Chỉ một dòng PAID khớp đầy đủ mới dẫn sang OTP. Biểu mẫu bị từ chối vì thiếu trường có luồng sửa riêng. Sau khi điền lại, Agent kiểm tra lại dữ liệu và chỉ cho gửi sửa một lần.
@@ -42,8 +44,20 @@ Cả hai đề tích hợp qua 5/5 cặp A–D và cả 4 phòng kịch bản. S
 
 **Đo riêng bộ nén.** Dựng lại prompt bằng hàm của runtime từ các snapshot có ref và memory_before của lượt mô phỏng đầu mỗi đề, với lịch sử hội thoại phòng khởi tạo rỗng. Đề 1 giảm từ 729.038 xuống 289.277 ký tự (60,3%). Đề 2 giảm từ 635.462 xuống 276.111 ký tự (56,5%). Kiểm tra lại JSON cho thấy ủy quyền, verified_facts, thông tin công cụ và danh sách ref giữ nguyên. Tỷ lệ ký tự không quy đổi trực tiếp thành token hay tiền.
 
+**Đo bằng model thật** (`simulation.grade_local`, không `--offline-mock`). Giữ nguyên `select_model`; thêm điều hướng determinist cho các bước đã rõ trên giao diện.
+
+| Đề | Đợt | Phòng qua mỗi lượt | N / A / S / E | Token TB | USD TB | T / T₀ | Điểm live |
+|---|---|---|---|---:|---:|---:|---:|
+| public_case_1 | 12:03:49 | 4/4 × 3 | 1 / 1 / 1 / 1 | 129.526 | 0,0362 | 0,36 | 105 |
+| public_case_2 (trước guided) | 12:10:05 | 0/4 · 4/4 · 0/4 | 1 / 0,33 / 0 / 1 | 211.625¹ | 0,0600¹ | 0,50 | 60,3 |
+| public_case_2 (có guided) | 12:31:08 | 4/4 × 3 | 1 / 1 / 1 / 1 | 76.855 | 0,0236 | 0,20 | 105 |
+
+¹ Chỉ tính lượt hoàn thành; hai lượt timeout ghi 0 token trong bảng chấm. Sau guided, phòng khí áp còn 8 bước/lượt (trước đó ~29), khoảng 18 thao tác/lượt không gọi model, không còn timeout trên 3 lượt đo.
+
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
 **Lỗi thực tế trong mô phỏng.** Đợt 11:49:50, đề 1 qua 4/4 và đề 2 qua 3/4. Ở Quầy thu ngân đề 2, lần gửi đầu bị từ chối tại bước 7. Agent đã điền lại năm trường ở bước 8–12, nhưng cảnh báo cũ vẫn hiện nên cổng chặn bước 13. Bộ nhớ nay phân biệt cảnh báo mới với thông báo tồn tại sau khi đã sửa. Đợt 11:52:50, bước 13 dẫn tới yêu cầu xác thực, bước 14 bàn giao thành công. Đề 1 giữ nguyên nhánh đối soát biên lai đã thanh toán.
 
-**Giới hạn.** Mô phỏng dùng bộ lập kế hoạch có sẵn và công cụ ảnh giả lập. Chưa đo độ chính xác của model, chất lượng nhận diện ảnh thật, chi phí thật, đề biến thể hay đề ẩn. Trước khi kết luận về điểm thưởng cần đo lại bản nền đề 1 và bản tích hợp cả hai đề bằng model thật. Với giao dịch ngoài đời, sổ đồng bộ chậm có thể chưa hiện biên lai dù lệnh đã được nhận. Cần thêm xác nhận từ hệ thống thanh toán trước khi gửi lại.
+**Lỗi thực tế trên model thật.** Đợt 12:10:05 đề 2 chỉ 1/3 lượt qua 4/4: Agent lặp Hồ sơ / Quy chế / Trạm (~29 bước) và hai lần chờ model ~94–96 giây đẩy tổng thời gian LLM vượt ngưỡng ~240 giây. Guided khóa thứ tự đọc bằng chứng trước khi mở Trạm; đợt 12:31:08 qua 3/3 × 4/4, chi phí TB $0,0236 so với T₀ $0,1200.
+
+**Giới hạn.** Điểm live trên hai đề công khai đã đo lại sau guided, nhưng chưa đo đề biến thể, đề ẩn hay độ ổn định theo giờ. Nhận diện kệ và chọn phương án bảo quản vẫn phụ thuộc model. Với giao dịch ngoài đời, sổ đồng bộ chậm có thể chưa hiện biên lai dù lệnh đã được nhận. Cần thêm xác nhận từ hệ thống thanh toán trước khi gửi lại.
